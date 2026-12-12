@@ -55,6 +55,11 @@ jobs:
       released: ${{ steps.release.outputs.releases_created }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          # The repair path below reads the tags this commit carries, so a re-run after
+          # release-please created the releases and then failed can still publish them.
+          fetch-depth: 0
+          fetch-tags: true
       - name: Check for package.json
         id: check-package
         run: |
@@ -71,31 +76,96 @@ jobs:
         with:
           token: ${{ env.token }}
           release-type: ${{ steps.check-package.outputs.type }}
-      - name: Find Dockerfiles for released paths
+      # What to publish is decided from *what this commit released*, not from what this run
+      # created. release-please creates the releases and tags, and then a later step of the same
+      # run can fail on a GitHub API error (a 502 was enough): the tags exist, the image and the
+      # npm package do not, and every re-run reports `releases_created=false` — so the release's
+      # artifacts were lost with the run that made it (@@F-878). The repair path reads the tags at
+      # HEAD instead, and skips whatever the registry already holds, which also makes a re-run of a
+      # healthy release a no-op.
+      - name: Find images to publish
         id: docker
-        if: steps.release.outputs.releases_created == 'true'
+        env:
+          RELEASED: ${{ steps.release.outputs.releases_created }}
+          PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
         run: |
+          set -euo pipefail
           shopt -s nullglob globstar extglob
+          paths="$(jq -r '.[]?' <<<"${PATHS_RELEASED:-[]}" | tr '\n' ' ')"
+          repair=0
+          if [ "$RELEASED" != 'true' ] || [ -z "${paths// /}" ]; then
+            repair=1
+            paths=''
+            if [ -f .release-please-manifest.json ] && [ -f release-please-config.json ]; then
+              if [ -n "${REGISTRY_PASSWORD:-}" ]; then
+                echo "$REGISTRY_PASSWORD" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
+              fi
+              at_head=$(git tag --points-at HEAD)
+              for path in $(jq -r '.packages | keys[]' release-please-config.json); do
+                component=$(jq -r --arg p "$path" '.packages[$p]["package-name"] // empty' release-please-config.json)
+                [ -n "$component" ] || component=$(basename "$path")
+                version=$(jq -r --arg p "$path" '.[$p] // empty' .release-please-manifest.json)
+                [ -n "$version" ] || continue
+                if grep -qx "${component}-v${version}" <<<"$at_head"; then
+                  paths="$paths $path"
+                fi
+              done
+            fi
+          fi
           PACKAGES="["
-          for path in ${{ join(fromJson(steps.release.outputs.paths_released), ' ') }}; do
+          for path in $paths; do
+            version=$(jq -r --arg p "$path" '.[$p] // empty' .release-please-manifest.json 2>/dev/null || true)
+            [ -n "$version" ] || continue
             for file in $path/**/*Dockerfile; do
-              PACKAGES="$PACKAGES{\"dockerfile\":\"$file\",\"image\":\"$(basename $file | cut -d'.' -f1)\",\"tags\":\"v$(jq -r ".[\"$path\"]" < .release-please-manifest.json)\"},"
+              image=$(basename "$file" | cut -d'.' -f1)
+              if [ "$repair" = '1' ] &&
+                 docker manifest inspect "ghcr.io/${{ github.repository_owner }}/${image}:v${version}" >/dev/null 2>&1; then
+                echo "::notice::${image}:v${version} is already published; nothing to build"
+                continue
+              fi
+              PACKAGES="$PACKAGES{\"dockerfile\":\"$file\",\"image\":\"$image\",\"tags\":\"v${version}\"},"
             done
           done
           PACKAGES="${PACKAGES%,}]"
           echo "changes=$PACKAGES" >> $GITHUB_OUTPUT
-      - name: Find NPM packages for released paths
+      - name: Find NPM packages to publish
         id: npm
-        if: steps.release.outputs.releases_created == 'true'
+        env:
+          RELEASED: ${{ steps.release.outputs.releases_created }}
+          PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
         run: |
+          set -euo pipefail
           shopt -s nullglob globstar extglob
+          paths="$(jq -r '.[]?' <<<"${PATHS_RELEASED:-[]}" | tr '\n' ' ')"
+          repair=0
+          if [ "$RELEASED" != 'true' ] || [ -z "${paths// /}" ]; then
+            repair=1
+            paths=''
+            if [ -f .release-please-manifest.json ] && [ -f release-please-config.json ]; then
+              at_head=$(git tag --points-at HEAD)
+              for path in $(jq -r '.packages | keys[]' release-please-config.json); do
+                component=$(jq -r --arg p "$path" '.packages[$p]["package-name"] // empty' release-please-config.json)
+                [ -n "$component" ] || component=$(basename "$path")
+                version=$(jq -r --arg p "$path" '.[$p] // empty' .release-please-manifest.json)
+                [ -n "$version" ] || continue
+                if grep -qx "${component}-v${version}" <<<"$at_head"; then
+                  paths="$paths $path"
+                fi
+              done
+            fi
+          fi
           PACKAGES="["
-          for path in ${{ join(fromJson(steps.release.outputs.paths_released), ' ') }}; do
+          for path in $paths; do
             if [ -f "$path/package.json" ]; then
-              VERSION=$(jq -r .version < "$path/package.json")
               NAME=$(jq -r .name < "$path/package.json")
+              VERSION=$(jq -r .version < "$path/package.json")
               PUBLISH=$(jq -r '.scripts."ci-publish"' < "$path/package.json")
               if [ -z "$PUBLISH" ] || [ "$PUBLISH" == "false" ] || [ "$PUBLISH" == "null" ]; then
+                continue
+              fi
+              if [ "$repair" = '1' ] && npm view "${NAME}@${VERSION}" version >/dev/null 2>&1; then
+                echo "::notice::${NAME}@${VERSION} is already published; nothing to publish"
                 continue
               fi
               PACKAGES="$PACKAGES{\"package\":\"$NAME\",\"path\":\"$path\"},"
@@ -106,7 +176,9 @@ jobs:
 
   publish-image:
     needs: release
-    if: needs.release.outputs.released == 'true' && needs.release.outputs.docker != '[]'
+    # What there is to publish is the `docker` list's business, not `released`'s: a repair run
+    # reports no releases created and still has images the tags promised (@@F-878).
+    if: needs.release.outputs.docker != '[]'
     strategy:
       matrix:
         include: ${{ fromJson(needs.release.outputs.docker) }}
@@ -124,10 +196,10 @@ jobs:
   setup-node:
     needs: release
     # This is the build job of a release, not only the npm gate: `chromatic` reads the
-    # `build` artifact it packs, so it has to run whenever a release happened, including
-    # a release whose `npm` list is empty (`publish-package` still decides what to
-    # publish from that list).
-    if: needs.release.outputs.released == 'true'
+    # `build` artifact it packs, so it has to run whenever there is something to publish —
+    # including a repair run, whose `released` is false while its `npm` list is not empty
+    # and `publish-package` has work to do (@@F-878).
+    if: needs.release.outputs.released == 'true' || needs.release.outputs.npm != '[]'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v6
@@ -204,7 +276,9 @@ jobs:
     needs:
       - release
       - setup-node
-    if: needs.release.outputs.released == 'true' && needs.release.outputs.npm != '[]'
+    # The list is the gate: it is empty on a run with nothing to publish, and non-empty on a
+    # repair run whose release already exists (@@F-878).
+    if: needs.release.outputs.npm != '[]'
     strategy:
       matrix:
         include: ${{ fromJson(needs.release.outputs.npm) }}
@@ -266,9 +340,10 @@ jobs:
 
   chromatic:
     # The Storybook baseline is taken from the build of this release, which `setup-node`
-    # makes and `publish-package` publishes, so it waits for it (`@@F-555`).
+    # makes and `publish-package` publishes, so it waits for it (`@@F-555`) — and runs on a
+    # repair run too, whose build is the release's build.
     needs: [release, setup-node]
-    if: needs.release.outputs.released == 'true'
+    if: needs.release.outputs.released == 'true' || needs.release.outputs.npm != '[]'
     runs-on: ubuntu-26.04
     env:
       CHROMATIC_PROJECT_TOKEN: ${{ secrets.CHROMATIC_PROJECT_TOKEN }}
