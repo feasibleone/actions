@@ -100,12 +100,20 @@ jobs:
           if ! gh run download "$run_id" --repo "$REPO" -n image-release -D "$RUNNER_TEMP/preflight" >/dev/null 2>&1; then
             fail_preflight "Build run $run_id for $pr_head has no image-release artifact"
           fi
+          if ! gh run download "$run_id" --repo "$REPO" -n ci-meta -D "$RUNNER_TEMP/preflight" >/dev/null 2>&1; then
+            fail_preflight "Build run $run_id for $pr_head has no ci-meta artifact"
+          fi
           meta="$RUNNER_TEMP/preflight/image-release"
+          ci_meta="$RUNNER_TEMP/preflight/ci-meta/ci-meta"
+          [ -f "$ci_meta" ] || ci_meta=$(find "$RUNNER_TEMP/preflight" -type f -name ci-meta | head -1)
           tree=$(git rev-parse HEAD^{tree})
           meta_tree=$(sed -n 's/^tree=//p' "$meta" | head -1)
+          ci_tree=$(sed -n 's/^tree=//p' "$ci_meta" | head -1)
+          tests=$(sed -n 's/^tests=//p' "$ci_meta" | head -1)
+          reused_from=$(sed -n 's/^reusedFrom=//p' "$ci_meta" | head -1)
           scan=$(sed -n 's/^scan=//p' "$meta" | head -1)
-          if [ "$meta_tree" != "$tree" ]; then
-            fail_preflight "Build run $run_id image-release tree $meta_tree does not match HEAD tree $tree"
+          if [ "$meta_tree" != "$tree" ] || [ "$ci_tree" != "$tree" ]; then
+            fail_preflight "Build run $run_id tree (image $meta_tree, meta $ci_tree) does not match HEAD tree $tree"
           fi
           if [ "$scan" != "pass" ]; then
             fail_preflight "Build run $run_id image scan verdict is ${scan:-missing}, not pass"
@@ -113,7 +121,26 @@ jobs:
           if [ "$conclusion" != "success" ]; then
             fail_preflight "Build run $run_id has a passing scan but concluded $conclusion"
           fi
-          echo "::notice::preflight passed: Build run $run_id scanned tree $tree"
+          if [ "$tests" != "run" ]; then
+            if [ "$tests" != "reused" ] || [ -z "$reused_from" ]; then
+              fail_preflight "Build run $run_id ci-meta tests=${tests:-missing} is neither a full run nor a verified reuse"
+            fi
+            previous_conclusion=$(gh api "repos/$REPO/actions/runs/$reused_from" --jq '.conclusion // empty')
+            if [ "$previous_conclusion" != "success" ]; then
+              fail_preflight "Build run $run_id reused tests from run $reused_from, which concluded ${previous_conclusion:-missing}"
+            fi
+            rm -rf "$RUNNER_TEMP/preflight-previous"
+            if ! gh run download "$reused_from" --repo "$REPO" -n ci-meta -D "$RUNNER_TEMP/preflight-previous" >/dev/null 2>&1; then
+              fail_preflight "Build run $run_id reused tests from run $reused_from, whose ci-meta could not be read"
+            fi
+            previous_meta="$RUNNER_TEMP/preflight-previous/ci-meta/ci-meta"
+            [ -f "$previous_meta" ] || previous_meta=$(find "$RUNNER_TEMP/preflight-previous" -type f -name ci-meta | head -1)
+            previous_tests=$(sed -n 's/^tests=//p' "$previous_meta" | head -1)
+            if [ "$previous_tests" != "run" ]; then
+              fail_preflight "Build run $run_id reused tests from run $reused_from, which did not run the full suite (tests=${previous_tests:-missing})"
+            fi
+          fi
+          echo "::notice::preflight passed: Build run $run_id scanned tree $tree (tests=${tests})"
       - name: Check for package.json
         id: check-package
         run: |

@@ -175,7 +175,7 @@ jobs:
         run: |
           set -euo pipefail
           tree=$(git rev-parse HEAD^{tree})
-          printf 'tree=%s\ntargets=all\n' "$tree" > common/temp/ci-meta
+          printf 'tree=%s\ntargets=all\ntests=run\n' "$tree" > common/temp/ci-meta
           cat common/temp/ci-meta
       - name: Upload CI metadata
         uses: actions/upload-artifact@v7
