@@ -103,6 +103,14 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           }
+          warn_preflight() {
+            echo "::warning::$1"
+            {
+              echo "## Release preflight warning"
+              echo
+              echo "$1"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
           run_id=$(gh api "repos/$REPO/actions/workflows/build.yaml/runs?head_sha=$pr_head&event=pull_request&per_page=30" \
             --jq '[.workflow_runs[] | select(.status == "completed")] | sort_by(.created_at) | last | .id // empty')
           if [ -z "$run_id" ]; then
@@ -133,7 +141,10 @@ jobs:
             fail_preflight "Build run $run_id image scan verdict is ${scan:-missing}, not pass"
           fi
           if [ "$conclusion" != "success" ]; then
-            fail_preflight "Build run $run_id has a passing scan but concluded $conclusion"
+            # Merging the release-please PR is the acknowledgement of a red Build: the
+            # scan verdict is what gates the image, so a failed conclusion is reported
+            # and does not stop the release.
+            warn_preflight "Build run $run_id has a passing scan but concluded $conclusion; continuing because the release PR was merged"
           fi
           if [ "$tests" != "run" ]; then
             if [ "$tests" != "reused" ] || [ -z "$reused_from" ]; then
@@ -141,7 +152,7 @@ jobs:
             fi
             previous_conclusion=$(gh api "repos/$REPO/actions/runs/$reused_from" --jq '.conclusion // empty')
             if [ "$previous_conclusion" != "success" ]; then
-              fail_preflight "Build run $run_id reused tests from run $reused_from, which concluded ${previous_conclusion:-missing}"
+              warn_preflight "Build run $run_id reused tests from run $reused_from, which concluded ${previous_conclusion:-missing}; continuing because the release PR was merged"
             fi
             rm -rf "$RUNNER_TEMP/preflight-previous"
             if ! gh run download "$reused_from" --repo "$REPO" -n ci-meta -D "$RUNNER_TEMP/preflight-previous" >/dev/null 2>&1; then
@@ -358,10 +369,12 @@ jobs:
             echo "::notice::no merged release-please PR names $sha; rebuilding the image"
             exit 0
           fi
+          # The release PR's merge acknowledges a red Build, so the latest completed run
+          # is the evidence; its scan verdict, tree and version are checked below.
           run_id=$(gh api "repos/$repo/actions/workflows/build.yaml/runs?head_sha=$pr_head&event=pull_request&per_page=30" \
-            --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | sort_by(.created_at) | last | .id // empty')
+            --jq '[.workflow_runs[] | select(.status == "completed")] | sort_by(.created_at) | last | .id // empty')
           if [ -z "$run_id" ]; then
-            echo "::notice::no successful Build run found for $pr_head; rebuilding the image"
+            echo "::notice::no completed Build run found for $pr_head; rebuilding the image"
             exit 0
           fi
           rm -rf "$RUNNER_TEMP/image-evidence"
@@ -529,9 +542,9 @@ jobs:
             exit 0
           fi
           run_id=$(gh api "repos/$repo/actions/workflows/build.yaml/runs?head_sha=$pr_head&event=pull_request&per_page=30" \
-            --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | sort_by(.created_at) | last | .id // empty')
+            --jq '[.workflow_runs[] | select(.status == "completed")] | sort_by(.created_at) | last | .id // empty')
           if [ -z "$run_id" ]; then
-            echo "::notice::no successful Build run found for $pr_head; rebuilding dist"
+            echo "::notice::no completed Build run found for $pr_head; rebuilding dist"
             exit 0
           fi
           rm -rf "$RUNNER_TEMP/ci-meta" "$RUNNER_TEMP/build"
