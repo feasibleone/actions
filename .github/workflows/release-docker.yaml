@@ -68,6 +68,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          echo "release=false" >> "$GITHUB_OUTPUT"
           head="${{ github.sha }}"
           release_commit="$head"
           tagged=$(git tag --points-at HEAD)
@@ -86,12 +87,13 @@ jobs:
                 --jq '[.[] | select(.head.ref | startswith("release-please--"))][0].head.sha // empty')
             fi
           fi
-          if [ -n "$pr_head" ] && [ -n "$tagged" ]; then
-            echo "::notice::the release commit already carries tag(s); skipping the release-PR preflight"
-            exit 0
-          fi
           if [ -z "$pr_head" ]; then
             echo "::notice::this push is not a release-please PR merge; skipping the release-PR preflight"
+            exit 0
+          fi
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$tagged" ]; then
+            echo "::notice::the release commit already carries tag(s); skipping the release-PR preflight"
             exit 0
           fi
           fail_preflight() {
@@ -182,6 +184,12 @@ jobs:
         with:
           token: ${{ env.token }}
           release-type: ${{ steps.check-package.outputs.type }}
+          # Only the push that merged a release-please PR (directly or under a stacked
+          # metrics PR) creates the release. Every other push still runs release-please
+          # to keep the release PR current, but must not pick up a release left pending
+          # by an earlier failed run: that would publish on an unrelated push, bypassing
+          # the preflight of the merge that owns it.
+          skip-github-release: ${{ steps.preflight.outputs.release != 'true' }}
       # What to publish is decided from *what this commit released*, not from what this run
       # created. release-please creates the releases and tags, and then a later step of the same
       # run can fail on a GitHub API error (a 502 was enough): the tags exist, the image and the
