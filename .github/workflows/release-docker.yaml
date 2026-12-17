@@ -68,14 +68,28 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          at_head=$(git tag --points-at HEAD)
-          if [ -n "$at_head" ]; then
-            echo "::notice::this commit already carries tag(s); skipping the release-PR preflight"
-            exit 0
-          fi
           head="${{ github.sha }}"
+          release_commit="$head"
+          tagged=$(git tag --points-at HEAD)
           pr_head=$(gh api "repos/$REPO/commits/$head/pulls" \
             --jq '[.[] | select(.head.ref | startswith("release-please--"))][0].head.sha // empty')
+          if [ -z "$pr_head" ]; then
+            # The metrics baseline PR is stacked on the release-please PR and can merge
+            # after it, so the tag commit is HEAD's first parent and the release-please
+            # PR is the one that merged there.
+            stacked=$(gh api "repos/$REPO/commits/$head/pulls" \
+              --jq '[.[] | select(.head.ref | startswith("metrics/release-please--"))][0].head.sha // empty')
+            if [ -n "$stacked" ] && git rev-parse -q --verify HEAD^1 >/dev/null 2>&1; then
+              release_commit=$(git rev-parse HEAD^1)
+              tagged=$(git tag --points-at "$release_commit")
+              pr_head=$(gh api "repos/$REPO/commits/$release_commit/pulls" \
+                --jq '[.[] | select(.head.ref | startswith("release-please--"))][0].head.sha // empty')
+            fi
+          fi
+          if [ -n "$pr_head" ] && [ -n "$tagged" ]; then
+            echo "::notice::the release commit already carries tag(s); skipping the release-PR preflight"
+            exit 0
+          fi
           if [ -z "$pr_head" ]; then
             echo "::notice::this push is not a release-please PR merge; skipping the release-PR preflight"
             exit 0
@@ -106,14 +120,14 @@ jobs:
           meta="$RUNNER_TEMP/preflight/image-release"
           ci_meta="$RUNNER_TEMP/preflight/ci-meta/ci-meta"
           [ -f "$ci_meta" ] || ci_meta=$(find "$RUNNER_TEMP/preflight" -type f -name ci-meta | head -1)
-          tree=$(git rev-parse HEAD^{tree})
+          tree=$(git rev-parse "$release_commit^{tree}")
           meta_tree=$(sed -n 's/^tree=//p' "$meta" | head -1)
           ci_tree=$(sed -n 's/^tree=//p' "$ci_meta" | head -1)
           tests=$(sed -n 's/^tests=//p' "$ci_meta" | head -1)
           reused_from=$(sed -n 's/^reusedFrom=//p' "$ci_meta" | head -1)
           scan=$(sed -n 's/^scan=//p' "$meta" | head -1)
           if [ "$meta_tree" != "$tree" ] || [ "$ci_tree" != "$tree" ]; then
-            fail_preflight "Build run $run_id tree (image $meta_tree, meta $ci_tree) does not match HEAD tree $tree"
+            fail_preflight "Build run $run_id tree (image $meta_tree, meta $ci_tree) does not match release commit $release_commit tree $tree"
           fi
           if [ "$scan" != "pass" ]; then
             fail_preflight "Build run $run_id image scan verdict is ${scan:-missing}, not pass"
@@ -162,8 +176,9 @@ jobs:
       # run can fail on a GitHub API error (a 502 was enough): the tags exist, the image and the
       # npm package do not, and every re-run reports `releases_created=false` — so the release's
       # artifacts were lost with the run that made it (@@F-878). The repair path reads the tags at
-      # HEAD instead, and skips whatever the registry already holds, which also makes a re-run of a
-      # healthy release a no-op.
+      # the released commit instead (not main HEAD, which a stacked metrics PR can move past it),
+      # and skips whatever the registry already holds, which also makes a re-run of a healthy
+      # release a no-op.
       - name: Resolve the released tag commit
         id: tag_commit
         env:
@@ -171,6 +186,11 @@ jobs:
           PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
         run: |
           set -euo pipefail
+          # release-please creates the tags during this run, after the checkout fetched
+          # the tag list, so a local tag lookup would miss them and anchor the release
+          # to main HEAD instead of the released commit.
+          git fetch --tags --force origin >/dev/null 2>&1 || \
+            echo "::warning::could not refresh tags from origin"
           paths="$(jq -r '.[]?' <<<"${PATHS_RELEASED:-[]}" | tr '\n' ' ')"
           if [ -z "${paths// /}" ]; then
             paths=$(jq -r '.packages | keys[]' release-please-config.json | tr '\n' ' ')
@@ -206,6 +226,7 @@ jobs:
         env:
           RELEASED: ${{ steps.release.outputs.releases_created }}
           PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
+          RELEASE_SHA: ${{ steps.tag_commit.outputs.sha }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
         run: |
           set -euo pipefail
@@ -219,7 +240,7 @@ jobs:
               if [ -n "${REGISTRY_PASSWORD:-}" ]; then
                 echo "$REGISTRY_PASSWORD" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
               fi
-              at_head=$(git tag --points-at HEAD)
+              at_head=$(git tag --points-at "${RELEASE_SHA:-HEAD}")
               for path in $(jq -r '.packages | keys[]' release-please-config.json); do
                 component=$(jq -r --arg p "$path" '.packages[$p]["package-name"] // empty' release-please-config.json)
                 [ -n "$component" ] || component=$(basename "$path")
@@ -252,6 +273,7 @@ jobs:
         env:
           RELEASED: ${{ steps.release.outputs.releases_created }}
           PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
+          RELEASE_SHA: ${{ steps.tag_commit.outputs.sha }}
         run: |
           set -euo pipefail
           shopt -s nullglob globstar extglob
@@ -261,7 +283,7 @@ jobs:
             repair=1
             paths=''
             if [ -f .release-please-manifest.json ] && [ -f release-please-config.json ]; then
-              at_head=$(git tag --points-at HEAD)
+              at_head=$(git tag --points-at "${RELEASE_SHA:-HEAD}")
               for path in $(jq -r '.packages | keys[]' release-please-config.json); do
                 component=$(jq -r --arg p "$path" '.packages[$p]["package-name"] // empty' release-please-config.json)
                 [ -n "$component" ] || component=$(basename "$path")
