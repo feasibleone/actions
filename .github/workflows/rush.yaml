@@ -169,6 +169,19 @@ jobs:
         with:
           name: build
           path: common/temp/build.tar.zst
+      - name: Write CI metadata
+        # The tree this run built, so a release or deploy can prove an artifact belongs to
+        # the commit it is about to promote before reusing it (@@D-1285).
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse HEAD^{tree})
+          printf 'tree=%s\ntargets=all\n' "$tree" > common/temp/ci-meta
+          cat common/temp/ci-meta
+      - name: Upload CI metadata
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-meta
+          path: common/temp/ci-meta
       - name: Pack the pnpm store
         # One file instead of 209k, which is the whole of this step's point (@@F-522).
         # The store is what the archive needs; the trees derived from it —
@@ -866,8 +879,15 @@ jobs:
     strategy:
       matrix:
         include: ${{ fromJson(needs.changes.outputs.changes) }}
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+      pull-requests: write
     uses: ./.github/workflows/docker.yaml
     with:
       dockerfile: ${{ matrix.dockerfile }}
       license-scan: false
       downstream: https://api.github.com/repos/infitx-org/profile-cd/actions/workflows/docker-image.yaml/dispatches
+    secrets:
+      REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}

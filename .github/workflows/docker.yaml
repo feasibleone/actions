@@ -31,14 +31,40 @@ on:
         required: false
         type: boolean
         default: true
+      staging-tag:
+        required: false
+        type: string
+        default: ''
+      version:
+        required: false
+        type: string
+        default: ''
+      metadata-artifact:
+        required: false
+        type: string
+        default: ''
+      ref:
+        required: false
+        type: string
+        default: ''
+    outputs:
+      digest:
+        value: ${{ jobs.build.outputs.digest }}
+      staging_tag:
+        value: ${{ jobs.build.outputs.staging_tag }}
+      tree:
+        value: ${{ jobs.build.outputs.tree }}
+      version:
+        value: ${{ jobs.build.outputs.version }}
+      scan:
+        value: ${{ jobs.build.outputs.scan }}
+      scanned_at:
+        value: ${{ jobs.build.outputs.scanned_at }}
     secrets:
       REGISTRY_PASSWORD:
         required: false
       TRIGGER_DOWNSTREAM:
         required: false
-
-env:
-  TEST_TAG: localbuild/testimage:latest
 
 jobs:
   build:
@@ -48,79 +74,149 @@ jobs:
       packages: write
       security-events: write
       pull-requests: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      staging_tag: ${{ steps.staging.outputs.tag }}
+      tree: ${{ steps.staging.outputs.tree }}
+      version: ${{ steps.summary.outputs.version }}
+      scan: ${{ steps.summary.outputs.scan }}
+      scanned_at: ${{ steps.summary.outputs.scanned_at }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ inputs.registry }}/${{ inputs.owner }}/${{ inputs.image }}
           tags: ${{ inputs.tags }}
-      - name: Exit if no tags matched
-        if: ${{ steps.meta.outputs.tags == '' }}
+          labels: |
+            org.opencontainers.image.version=${{ inputs.version || github.ref_name }}
+            org.opencontainers.image.revision=${{ inputs.ref || github.sha }}
+
+      - name: Decide the staging tag
+        id: staging
         run: |
-          echo "No tags matched, exiting job."
-          exit 0
-      - name: Checkout repository
-        uses: actions/checkout@v6
+          set -euo pipefail
+          tree=$(git rev-parse HEAD^{tree})
+          staging="${{ inputs.staging-tag }}"
+          if [ -z "$staging" ]; then
+            staging="${{ inputs.registry }}/${{ inputs.owner }}/${{ inputs.image }}:tree-${tree}"
+          fi
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "tag=$staging" >> "$GITHUB_OUTPUT"
+          echo "STAGING_TAG=$staging" >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
       - name: Log into registry ${{ inputs.registry }}
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           registry: ${{ inputs.registry }}
           username: ${{ github.actor }}
           password: ${{ secrets.REGISTRY_PASSWORD }}
 
-      - name: Build Docker image
+      - name: Build and push the staging image
         id: build
         uses: docker/build-push-action@v7
         with:
-          load: true
+          push: true
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
-          tags: ${{ env.TEST_TAG }}
+          tags: ${{ env.STAGING_TAG }}
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Run the Anchore Grype scan action
-        uses: anchore/scan-action@v7
         id: scan
+        continue-on-error: true
+        uses: anchore/scan-action@v7
         with:
-          image: ${{ env.TEST_TAG }}
+          image: ${{ env.STAGING_TAG }}@${{ steps.build.outputs.digest }}
           fail-build: true
           severity-cutoff: critical
-          output-format: table
+          output-format: json
+          output-file: /tmp/grype.json
+          cache-db: true
 
-      - name: Generate vulnerability summary
-        if: failure() && steps.scan.outcome == 'failure'
+      - name: Render the vulnerability summary
+        id: summary
+        if: always()
+        env:
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          IMAGE_REF: ${{ env.STAGING_TAG || 'unknown' }}@${{ steps.build.outputs.digest }}
         run: |
-          echo "## 🚨 Critical Vulnerabilities Detected" > /tmp/vuln-summary.md
-          echo "" >> /tmp/vuln-summary.md
-          echo "The following critical vulnerabilities were found during the security scan:" >> /tmp/vuln-summary.md
-          echo "" >> /tmp/vuln-summary.md
+          set -euo pipefail
+          if [ "$SCAN_OUTCOME" = "success" ]; then scan=pass; else scan=fail; fi
+          # The reusable workflow runs in the caller's checkout, so render the summary inline
+          # rather than looking for a script in the caller repository.
+          out=/tmp/vuln-summary.md
+          {
+            echo "## Vulnerability scan"
+            echo
+            echo "- **Image:** \`${IMAGE_REF:-unknown}\`"
+            if [ -n "${{ inputs.version }}" ]; then
+              echo "- **Version:** \`${{ inputs.version }}\`"
+            fi
+            echo "- **Severity cutoff:** \`critical\`"
+            if [ -n "$IMAGE_REF" ] && [ -s /tmp/grype.json ] && jq -e . /tmp/grype.json >/dev/null 2>&1; then
+              count=$(jq -r '
+                [.matches[]? | select((.vulnerability.severity // "") | ascii_downcase == "critical")]
+                | length' /tmp/grype.json)
+              echo "- **Critical vulnerabilities:** $count"
+              echo
+              if [ "$count" -gt 0 ]; then
+                echo "| ID | Package | Installed | Fixed |"
+                echo "| --- | --- | --- | --- |"
+                jq -r '
+                  [.matches[]? | select((.vulnerability.severity // "") | ascii_downcase == "critical")]
+                  | sort_by(.vulnerability.id, .artifact.name)
+                  | .[]
+                  | "| \(.vulnerability.id // "") | \(.artifact.name // "") | \(.artifact.version // "") | \(.vulnerability.fix.versions[0] // "none") |"' /tmp/grype.json
+              else
+                echo "No critical vulnerabilities found."
+              fi
+            else
+              echo "- **Result:** no structured scan output was produced"
+            fi
+            if [ "$SCAN_OUTCOME" != "success" ]; then
+              echo
+              echo "The scan failed (outcome: \`$SCAN_OUTCOME\`)."
+            fi
+          } > "$out"
+          cat "$out" >> "$GITHUB_STEP_SUMMARY"
+          tree=$(git rev-parse HEAD^{tree})
+          scanned_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "scan=$scan" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          echo "scanned_at=$scanned_at" >> "$GITHUB_OUTPUT"
+          staging="${STAGING_TAG:-}"
+          {
+            echo "tree=$tree"
+            echo "stagingTag=$staging"
+            echo "digest=${{ steps.build.outputs.digest }}"
+            echo "version=${{ inputs.version }}"
+            echo "scan=$scan"
+            echo "scannedAt=$scanned_at"
+          } > /tmp/image-release
+          cat /tmp/image-release
 
-          # Extract header and critical vulnerabilities from scan output
-          if grep -qi "Critical" "${{ steps.scan.outputs.table }}"; then
-            echo "\`\`\`" >> /tmp/vuln-summary.md
-            head -1 "${{ steps.scan.outputs.table }}" >> /tmp/vuln-summary.md
-            grep -i "Critical" "${{ steps.scan.outputs.table }}" >> /tmp/vuln-summary.md
-            echo "\`\`\`" >> /tmp/vuln-summary.md
-          else
-            echo "No critical vulnerabilities found (but build failed for other reasons)." >> /tmp/vuln-summary.md
-          fi
+      - name: Upload the image release metadata
+        if: always() && inputs.metadata-artifact != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.metadata-artifact }}
+          path: /tmp/image-release
 
-          echo "" >> /tmp/vuln-summary.md
-          echo "Please review and address these vulnerabilities before merging." >> /tmp/vuln-summary.md
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            cat /tmp/vuln-summary.md >> $GITHUB_STEP_SUMMARY
-          fi
-
-      - uses: marocchino/sticky-pull-request-comment@v2
-        name: Post vulnerability summary comment
-        if: failure() && steps.scan.outcome == 'failure' && github.event_name == 'pull_request'
+      - name: Post vulnerability summary comment
+        if: steps.scan.outcome != 'success' && github.event_name == 'pull_request'
+        uses: marocchino/sticky-pull-request-comment@v2
         with:
           path: /tmp/vuln-summary.md
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -135,37 +231,45 @@ jobs:
           fi
 
       - name: License scan
-        if: ${{ steps.check-package.outputs.exists == 'true'  && inputs.license-scan }}
+        if: ${{ steps.check-package.outputs.exists == 'true' && inputs.license-scan && steps.scan.outcome == 'success' }}
         run: |
           git clone https://github.com/mojaloop/license-scanner /tmp/license-scanner
           cd /tmp/license-scanner
           make build default-files set-up
-          mode=docker dockerImages=${{ env.TEST_TAG }} make run
+          mode=docker dockerImages=$STAGING_TAG@${{ steps.build.outputs.digest }} make run
 
       - name: Upload License scan results
-        if: ${{ steps.check-package.outputs.exists == 'true' && inputs.license-scan }}
+        if: ${{ steps.check-package.outputs.exists == 'true' && inputs.license-scan && steps.scan.outcome == 'success' }}
         uses: actions/upload-artifact@v5
         with:
           name: license-scan-results-${{ inputs.image }}
           path: /tmp/license-scanner/results
 
-      - name: Push Docker image
-        if: ${{ github.event_name != 'pull_request' }}
-        id: push
-        uses: docker/build-push-action@v7
+      - name: Promote the scanned digest to the final tags
+        if: ${{ github.event_name != 'pull_request' && steps.scan.outcome == 'success' && inputs.tags != '' }}
         env:
-          DOCKER_BUILD_SUMMARY: 'false'
-        with:
-          push: true
-          context: ${{ inputs.context }}
-          file: ${{ inputs.dockerfile }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          FINAL_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            args+=(--tag "$tag")
+          done <<< "$FINAL_TAGS"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo 'No final tags matched; nothing to promote.'
+            exit 0
+          fi
+          if [ -n "${{ inputs.version }}" ]; then
+            args+=(--annotation "index:org.opencontainers.image.version=${{ inputs.version }}")
+            args+=(--annotation "index:org.opencontainers.image.revision=${{ inputs.ref || github.sha }}")
+            args+=(--annotation "index:org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+          fi
+          docker buildx imagetools create "${args[@]}" \
+            "$STAGING_TAG@${{ steps.build.outputs.digest }}"
 
       - name: Trigger downstream workflow
-        if: ${{ github.event_name != 'pull_request' }}
+        if: ${{ github.event_name != 'pull_request' && steps.scan.outcome == 'success' }}
         run: |
           # Trigger downstream workflow if TRIGGER_DOWNSTREAM secret is set
           if [ -z "${{ secrets.TRIGGER_DOWNSTREAM }}" ]; then
@@ -179,3 +283,9 @@ jobs:
               -H "Authorization: Bearer ${{ secrets.TRIGGER_DOWNSTREAM }}" \
               ${{ inputs.downstream }} \
               -d '{"ref":"main","inputs":{"upstream":"${{ github.event.repository.url }}","image":"${{ inputs.registry }}/${{ inputs.owner }}/${{ inputs.image }}","tag":"${{ steps.meta.outputs.version }}"}}'
+
+      - name: Fail on critical vulnerabilities
+        if: steps.scan.outcome != 'success'
+        run: |
+          echo "::error::the image scan failed; see the vulnerability summary"
+          exit 1

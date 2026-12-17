@@ -53,6 +53,7 @@ jobs:
       docker: ${{ steps.docker.outputs.changes }}
       npm: ${{ steps.npm.outputs.changes }}
       released: ${{ steps.release.outputs.releases_created }}
+      sha: ${{ steps.tag_commit.outputs.sha }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -60,6 +61,59 @@ jobs:
           # release-please created the releases and then failed can still publish them.
           fetch-depth: 0
           fetch-tags: true
+      - name: Check the release PR image scan
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          at_head=$(git tag --points-at HEAD)
+          if [ -n "$at_head" ]; then
+            echo "::notice::this commit already carries tag(s); skipping the release-PR preflight"
+            exit 0
+          fi
+          head="${{ github.sha }}"
+          pr_head=$(gh api "repos/$REPO/commits/$head/pulls" \
+            --jq '[.[] | select(.head.ref | startswith("release-please--"))][0].head.sha // empty')
+          if [ -z "$pr_head" ]; then
+            echo "::notice::this push is not a release-please PR merge; skipping the release-PR preflight"
+            exit 0
+          fi
+          fail_preflight() {
+            echo "::error::$1"
+            {
+              echo "## Release preflight failed"
+              echo
+              echo "$1"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          run_id=$(gh api "repos/$REPO/actions/workflows/build.yaml/runs?head_sha=$pr_head&event=pull_request&per_page=30" \
+            --jq '[.workflow_runs[] | select(.status == "completed")] | sort_by(.created_at) | last | .id // empty')
+          if [ -z "$run_id" ]; then
+            fail_preflight "no completed Build run found for release-please PR head $pr_head"
+          fi
+          conclusion=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.conclusion // empty')
+          rm -rf "$RUNNER_TEMP/preflight"
+          mkdir -p "$RUNNER_TEMP/preflight"
+          if ! gh run download "$run_id" --repo "$REPO" -n image-release -D "$RUNNER_TEMP/preflight" >/dev/null 2>&1; then
+            fail_preflight "Build run $run_id for $pr_head has no image-release artifact"
+          fi
+          meta="$RUNNER_TEMP/preflight/image-release"
+          tree=$(git rev-parse HEAD^{tree})
+          meta_tree=$(sed -n 's/^tree=//p' "$meta" | head -1)
+          scan=$(sed -n 's/^scan=//p' "$meta" | head -1)
+          if [ "$meta_tree" != "$tree" ]; then
+            fail_preflight "Build run $run_id image-release tree $meta_tree does not match HEAD tree $tree"
+          fi
+          if [ "$scan" != "pass" ]; then
+            fail_preflight "Build run $run_id image scan verdict is ${scan:-missing}, not pass"
+          fi
+          if [ "$conclusion" != "success" ]; then
+            fail_preflight "Build run $run_id has a passing scan but concluded $conclusion"
+          fi
+          echo "::notice::preflight passed: Build run $run_id scanned tree $tree"
       - name: Check for package.json
         id: check-package
         run: |
@@ -83,6 +137,43 @@ jobs:
       # artifacts were lost with the run that made it (@@F-878). The repair path reads the tags at
       # HEAD instead, and skips whatever the registry already holds, which also makes a re-run of a
       # healthy release a no-op.
+      - name: Resolve the released tag commit
+        id: tag_commit
+        env:
+          RELEASED: ${{ steps.release.outputs.releases_created }}
+          PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
+        run: |
+          set -euo pipefail
+          paths="$(jq -r '.[]?' <<<"${PATHS_RELEASED:-[]}" | tr '\n' ' ')"
+          if [ -z "${paths// /}" ]; then
+            paths=$(jq -r '.packages | keys[]' release-please-config.json | tr '\n' ' ')
+          fi
+          declare -A wanted=()
+          for path in $paths; do
+            component=$(jq -r --arg p "$path" '.packages[$p]["package-name"] // empty' release-please-config.json 2>/dev/null || true)
+            [ -n "$component" ] || component=$(basename "$path")
+            version=$(jq -r --arg p "$path" '.[$p] // empty' .release-please-manifest.json 2>/dev/null || true)
+            [ -n "$version" ] || continue
+            tag="${component}-v${version}"
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              wanted["$tag"]=1
+            fi
+          done
+          sha=""
+          if [ "${#wanted[@]}" -gt 0 ]; then
+            while IFS= read -r tag; do
+              if [ -n "${wanted[$tag]:-}" ]; then
+                sha=$(git rev-parse "${tag}^{commit}")
+                echo "::notice::released tag $tag resolves to $sha"
+                break
+              fi
+            done < <(git tag --sort=-creatordate)
+          fi
+          if [ -z "$sha" ]; then
+            sha=$(git rev-parse HEAD)
+            echo "::notice::no released tag names this run; anchoring release work to HEAD $sha"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Find images to publish
         id: docker
         env:
@@ -182,11 +273,172 @@ jobs:
     strategy:
       matrix:
         include: ${{ fromJson(needs.release.outputs.docker) }}
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+      pull-requests: read
+      security-events: write
+    outputs:
+      promoted: ${{ steps.result.outputs.promoted }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+      - uses: docker/setup-buildx-action@v4
+      - name: Log into registry ghcr.io
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+      - name: Resolve the release-please image evidence
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGS: ${{ matrix.tags }}
+        run: |
+          set -euo pipefail
+          echo "promote=false" >> "$GITHUB_OUTPUT"
+          sha="${{ needs.release.outputs.sha }}"
+          repo="${{ github.repository }}"
+          pr_head=$(gh api "repos/$repo/commits/$sha/pulls" \
+            --jq '[.[] | select(.head.ref | startswith("release-please--"))][0].head.sha // empty')
+          if [ -z "$pr_head" ]; then
+            echo "::notice::no merged release-please PR names $sha; rebuilding the image"
+            exit 0
+          fi
+          run_id=$(gh api "repos/$repo/actions/workflows/build.yaml/runs?head_sha=$pr_head&event=pull_request&per_page=30" \
+            --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | sort_by(.created_at) | last | .id // empty')
+          if [ -z "$run_id" ]; then
+            echo "::notice::no successful Build run found for $pr_head; rebuilding the image"
+            exit 0
+          fi
+          rm -rf "$RUNNER_TEMP/image-evidence"
+          mkdir -p "$RUNNER_TEMP/image-evidence"
+          if ! gh run download "$run_id" --repo "$repo" -n image-release -D "$RUNNER_TEMP/image-evidence" >/dev/null 2>&1; then
+            echo "::notice::Build run $run_id has no image-release artifact; rebuilding the image"
+            exit 0
+          fi
+          meta="$RUNNER_TEMP/image-evidence/image-release"
+          tree=$(git rev-parse HEAD^{tree})
+          meta_tree=$(sed -n 's/^tree=//p' "$meta" | head -1)
+          staging=$(sed -n 's/^stagingTag=//p' "$meta" | head -1)
+          digest=$(sed -n 's/^digest=//p' "$meta" | head -1)
+          version=$(sed -n 's/^version=//p' "$meta" | head -1)
+          scan=$(sed -n 's/^scan=//p' "$meta" | head -1)
+          scanned_at=$(sed -n 's/^scannedAt=//p' "$meta" | head -1)
+          expected_version=$(printf '%s' "$TAGS" | tr ',' '\n' | head -1 | tr -d '[:space:]')
+          if [ "$meta_tree" != "$tree" ]; then
+            echo "::notice::image-release tree $meta_tree does not match $tree; rebuilding the image"
+            exit 0
+          fi
+          if [ "$version" != "$expected_version" ]; then
+            echo "::notice::image-release version $version does not match $expected_version; rebuilding the image"
+            exit 0
+          fi
+          if [ "$scan" != "pass" ]; then
+            echo "::notice::image-release scan is ${scan:-missing}; rebuilding the image"
+            exit 0
+          fi
+          if [ -z "$staging" ] || [ -z "$digest" ]; then
+            echo "::notice::image-release names no staging image; rebuilding the image"
+            exit 0
+          fi
+          if ! docker manifest inspect "${staging}@${digest}" >/dev/null 2>&1; then
+            echo "::notice::the scanned digest is not in the registry; rebuilding the image"
+            exit 0
+          fi
+          stale=false
+          if [ -n "$scanned_at" ]; then
+            scanned_epoch=$(date -u -d "$scanned_at" +%s 2>/dev/null || echo 0)
+            now=$(date -u +%s)
+            if [ "$scanned_epoch" -gt 0 ] && [ $((now - scanned_epoch)) -gt 86400 ]; then
+              stale=true
+            fi
+          fi
+          echo "promote=true" >> "$GITHUB_OUTPUT"
+          echo "stale=$stale" >> "$GITHUB_OUTPUT"
+          echo "staging=$staging" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "scanned_at=$scanned_at" >> "$GITHUB_OUTPUT"
+      - name: Re-scan a stale digest
+        id: rescan
+        if: steps.evidence.outputs.promote == 'true' && steps.evidence.outputs.stale == 'true'
+        uses: anchore/scan-action@v7
+        with:
+          image: ${{ steps.evidence.outputs.staging }}@${{ steps.evidence.outputs.digest }}
+          fail-build: true
+          severity-cutoff: critical
+          output-format: json
+          output-file: /tmp/rescan.json
+          cache-db: true
+      - name: Promote the scanned digest to the release tag
+        id: promote
+        if: steps.evidence.outputs.promote == 'true'
+        env:
+          STAGING: ${{ steps.evidence.outputs.staging }}
+          DIGEST: ${{ steps.evidence.outputs.digest }}
+          VERSION: ${{ steps.evidence.outputs.version }}
+          SCANNED_AT: ${{ steps.evidence.outputs.scanned_at }}
+          TAGS: ${{ matrix.tags }}
+          REVISION: ${{ needs.release.outputs.sha }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          args=()
+          IFS=',' read -ra tag_list <<< "$TAGS"
+          for tag in "${tag_list[@]}"; do
+            tag=$(echo "$tag" | xargs)
+            [ -n "$tag" ] || continue
+            args+=(--tag "ghcr.io/${{ github.repository_owner }}/${IMAGE}:${tag}")
+          done
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error::no release tag to promote"
+            exit 1
+          fi
+          if [ -n "$VERSION" ]; then
+            args+=(--annotation "index:org.opencontainers.image.version=$VERSION")
+          fi
+          args+=(--annotation "index:org.opencontainers.image.revision=$REVISION")
+          if [ -n "$SCANNED_AT" ]; then
+            args+=(--annotation "index:org.opencontainers.image.created=$SCANNED_AT")
+          fi
+          docker buildx imagetools create "${args[@]}" "$STAGING@$DIGEST"
+          echo "promoted=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::promoted $STAGING@$DIGEST to $IMAGE:$TAGS"
+      - name: Record the promotion outcome
+        id: result
+        if: always()
+        env:
+          PROMOTED: ${{ steps.promote.outputs.promoted }}
+        run: |
+          promoted="${PROMOTED:-false}"
+          echo "promoted=$promoted" >> "$GITHUB_OUTPUT"
+          if [ "$promoted" != "true" ]; then
+            echo "::notice::no promotable image evidence for ${{ matrix.image }}; the rebuild path builds and scans it"
+          fi
+
+  publish-image-rebuild:
+    needs: [release, publish-image]
+    if: needs.release.outputs.docker != '[]' && needs.publish-image.result == 'success' && needs.publish-image.outputs.promoted != 'true'
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: write
+      security-events: write
+    strategy:
+      matrix:
+        include: ${{ fromJson(needs.release.outputs.docker) }}
     uses: ./.github/workflows/docker.yaml
     with:
       dockerfile: ${{ matrix.dockerfile }}
       tags: ${{ matrix.tags }}
       image: ${{ matrix.image }}
+      ref: ${{ needs.release.outputs.sha }}
+      version: ${{ matrix.tags }}
       license-scan: false
       downstream: https://api.github.com/repos/infitx-org/profile-cd/actions/workflows/docker-image.yaml/dispatches
     secrets:
@@ -201,13 +453,64 @@ jobs:
     # and `publish-package` has work to do (@@F-878).
     if: needs.release.outputs.released == 'true' || needs.release.outputs.npm != '[]'
     runs-on: ubuntu-26.04
+    outputs:
+      reuse: ${{ steps.evidence.outputs.reuse }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.release.outputs.sha }}
       - &node
         name: Use Node.js ${{ inputs.node-version }}
         uses: actions/setup-node@v6
         with:
           node-version: ${{ inputs.node-version }}
+      - name: Resolve the release build artifact
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "reuse=false" >> "$GITHUB_OUTPUT"
+          sha="${{ needs.release.outputs.sha }}"
+          repo="${{ github.repository }}"
+          pr_head=$(gh api "repos/$repo/commits/$sha/pulls" \
+            --jq '[.[] | select(.head.ref | startswith("release-please--"))][0].head.sha // empty')
+          if [ -z "$pr_head" ]; then
+            echo "::notice::no merged release-please PR names $sha; rebuilding dist"
+            exit 0
+          fi
+          run_id=$(gh api "repos/$repo/actions/workflows/build.yaml/runs?head_sha=$pr_head&event=pull_request&per_page=30" \
+            --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | sort_by(.created_at) | last | .id // empty')
+          if [ -z "$run_id" ]; then
+            echo "::notice::no successful Build run found for $pr_head; rebuilding dist"
+            exit 0
+          fi
+          rm -rf "$RUNNER_TEMP/ci-meta" "$RUNNER_TEMP/build"
+          if ! gh run download "$run_id" --repo "$repo" -n ci-meta -D "$RUNNER_TEMP/ci-meta" >/dev/null 2>&1; then
+            echo "::notice::Build run $run_id has no ci-meta artifact; rebuilding dist"
+            exit 0
+          fi
+          tree=$(git rev-parse HEAD^{tree})
+          meta_tree=$(sed -n 's/^tree=//p' "$RUNNER_TEMP/ci-meta/ci-meta" | head -1)
+          if [ "$meta_tree" != "$tree" ]; then
+            echo "::notice::Build run $run_id tree $meta_tree does not match $tree; rebuilding dist"
+            exit 0
+          fi
+          if ! gh run download "$run_id" --repo "$repo" -n build -D "$RUNNER_TEMP/build" >/dev/null 2>&1; then
+            echo "::notice::Build run $run_id has no build artifact; rebuilding dist"
+            exit 0
+          fi
+          archive="$RUNNER_TEMP/build/build.tar.zst"
+          if [ ! -s "$archive" ] || \
+             ! zstd -dc "$archive" | tar -tf - > "$RUNNER_TEMP/build-files.txt" || \
+             [ ! -s "$RUNNER_TEMP/build-files.txt" ]; then
+            echo "::notice::Build run $run_id build artifact carries no files; rebuilding dist"
+            exit 0
+          fi
+          echo "reuse=true" >> "$GITHUB_OUTPUT"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "::notice::reusing build artifact from Build run $run_id for tree $tree"
+
       - &cache
         name: cache pnpm store
         id: cache
@@ -233,6 +536,7 @@ jobs:
       - name: Rush Install
         run: node common/scripts/install-run-rush.js install
       - name: Rush rebuild
+        if: steps.evidence.outputs.reuse != 'true'
         run: node common/scripts/install-run-rush.js rebuild --verbose
       - name: Pack the build output
         # The dist trees this job built, as one file, for the same reasons `rush.yaml`
@@ -242,6 +546,12 @@ jobs:
         # commit first wrote the cache key.
         run: |
           set -euo pipefail
+          if [ "${{ steps.evidence.outputs.reuse }}" = "true" ]; then
+            mkdir -p common/temp
+            cp "$RUNNER_TEMP/build/build.tar.zst" common/temp/build.tar.zst
+            ls -l common/temp/build.tar.zst
+            exit 0
+          fi
           shopt -s nullglob
           TREES=()
           for CATEGORY in app core realm suite demo test tools ext library; do
@@ -263,6 +573,17 @@ jobs:
         with:
           name: build
           path: common/temp/build.tar.zst
+      - name: Write CI metadata
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse HEAD^{tree})
+          printf 'tree=%s\ntargets=release\n' "$tree" > common/temp/ci-meta
+          cat common/temp/ci-meta
+      - name: Upload CI metadata
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-meta
+          path: common/temp/ci-meta
       - name: Pack the pnpm store
         run: |
           if [ -d common/temp/pnpm-store ]; then
@@ -285,6 +606,8 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.release.outputs.sha }}
       - *node
       # `&cache-restore` is the anchor the jobs that do not build use. Only a job
       # that runs `rush rebuild` may write the shared pnpm key. A job that only
@@ -304,7 +627,7 @@ jobs:
           # did not build, and its `Fail if cache not hit` guard means what it says, so this key
           # has to match exactly rather than fall back to an older archive.
       - name: Fail if cache not hit
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && needs.setup-node.outputs.reuse != 'true'
         run: exit 1
       - *unpack
       # What this job publishes is the build `setup-node` made in this run — the
@@ -348,16 +671,20 @@ jobs:
     env:
       CHROMATIC_PROJECT_TOKEN: ${{ secrets.CHROMATIC_PROJECT_TOKEN }}
       CHROMATIC_BRANCH: main
-      CHROMATIC_SHA: ${{ github.sha }}
+      CHROMATIC_SHA: ${{ needs.release.outputs.sha || github.sha }}
       CHROMATIC_SLUG: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.release.outputs.sha }}
           fetch-depth: 0
       - *node
       # Restore only: this job never builds, so its filesystem must not become the
       # cache for a key the test jobs read (see the anchor in `publish-package`).
       - *cache-restore
+      - name: Fail if cache not hit
+        if: steps.cache.outputs.cache-hit != 'true' && needs.setup-node.outputs.reuse != 'true'
+        run: exit 1
       - *unpack
       - *download-build
       - *unpack-build
